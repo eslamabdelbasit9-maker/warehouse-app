@@ -4474,7 +4474,9 @@ def ask_page(request: Request, q: str = "", pick: str = "", db: Session = Depend
     # 2) الأسماء: مورد / عميل / صنف / وحدة — إلا لو الجملة كلها اسم صفحة («الوارد شهر 10») ومفيش نوع مكتوب
     full_page = bool(pages) and not pages[0][2] and not a.types
     if name_q and not acted and not full_page:
-        want = a.types or {"supplier", "customer", "item", "unit"}
+        # «كشف حساب خلاطة اسفلت نجران» = وحدة بنوعها، مش صنف ولا مورد (إلا لو السؤال عن رصيد/حركة صنف)
+        only_unit = all(x in ASK.UNIT_WORDS for x in name_q) and not a.verbs & {"balance", "moves"}
+        want = a.types or ({"unit"} if only_unit else {"supplier", "customer", "item", "unit"})
         typed = 0.05 if a.types else 0.0
         if "supplier" in want and (user.has(*SUP_VIEW) or user.has(*PAY_VIEW)):
             sup = _ask_suppliers(db, user)
@@ -4489,8 +4491,13 @@ def ask_page(request: Request, q: str = "", pick: str = "", db: Session = Depend
         if "unit" in want:
             b = typed + 0.03 * bool(a.verbs & {"statement", "issue"})
             units = [u for s in ([site] if site else sites) for u in s.units if u.active]
-            for sc, u in ASK.rank(name_q, [(u, u.name) for u in units]):
-                hits.append((sc + b, "unit", u.name, u.site.name, unit_url(u), f"unit:{u.id}"))
+            found = ASK.rank(name_q, [(u, f"{u.name} {ASK.UNIT_KIND_TEXT.get(u.kind, '')}") for u in units])
+            # لو أكتر من وحدة قريبة (اسمين متشابهين في نفس الموقع) عدد طلبات كل واحدة بيوضّح أنهي المستخدمة
+            n_req = dict(db.query(Req.unit_id, func.count(Req.id)).filter(Req.unit_id.in_([u.id for _, u in found]))
+                         .group_by(Req.unit_id)) if len(found) > 1 else {}
+            for sc, u in found:
+                sub = u.site.name + (f" — {n_req.get(u.id, 0)} طلب صرف" if n_req else "")
+                hits.append((sc + b, "unit", u.name, sub, unit_url(u), f"unit:{u.id}"))
         if "item" in want:
             # «كشف حساب» غالبًا مورد/عميل/وحدة مش صنف، و«حركة/رصيد» غالبًا صنف
             b = typed + 0.03 * bool(a.verbs & {"moves", "balance"}) - 0.1 * (bool(a.verbs & {"statement"}) and not a.verbs & {"moves", "balance"})
@@ -4539,7 +4546,7 @@ def ask_page(request: Request, q: str = "", pick: str = "", db: Session = Depend
     sure = (top[0] >= 0.75 and (len(hits) == 1 or top[0] - nxt >= 0.1 or (top[0] >= 0.99 > nxt))) or (len(hits) == 1 and top[1] == "page")
     if sure:
         if top[4]:
-            label = f"كشف حساب الوحدة — {top[2]}" + ("" if site else f" — {top[3]}") if top[1] == "unit" else top[2]
+            label = f"كشف حساب الوحدة — {top[2]}" + ("" if site else f" — {top[3].split(' — ')[0]}") if top[1] == "unit" else top[2]
             return go(label, top[4])
         card = answer(*top[5].split(":", 1))
         if card:

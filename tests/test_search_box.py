@@ -87,7 +87,9 @@ def env():
     s1, s2 = Site(code="KRJ", name="الخرج"), Site(code="HAL", name="حائل")
     db.add_all([s1, s2]); db.flush()
     u1 = Unit(site_id=s1.id, name="كسارة الخرج", kind="crusher")
-    db.add_all([u1, Unit(site_id=s2.id, name="كسارة حائل", kind="crusher")])
+    u2 = Unit(site_id=s1.id, name="اسفلت", kind="asphalt")   # اسمها المسجّل «اسفلت» والناس بتقول «خلاطة اسفلت»
+    db.add_all([u1, u2, Unit(site_id=s2.id, name="كسارة حائل", kind="crusher")])
+    db.add(Item(code="ASK-3", name="سير خلاطة اسفلت تجربة", uom="قطعة"))
     a, b = Item(code="ASK-1", name="فلتر زيت تجربة", uom="قطعة"), Item(code="ASK-2", name="فلتر هواء تجربة", uom="قطعة")
     db.add_all([a, b]); db.flush()
     db.add_all([OpeningBalance(site_id=s1.id, item_id=a.id, qty=7, value=700), OpeningBalance(site_id=s2.id, item_id=a.id, qty=5, value=500)])
@@ -109,7 +111,7 @@ def env():
     db.add_all(users.values())
     db.commit()
     AC.mark_dirty()
-    ids = dict(s1=s1.id, s2=s2.id, u1=u1.id, a=a.id, b=b.id, d=d, **{k: u.id for k, u in users.items()})
+    ids = dict(s1=s1.id, s2=s2.id, u1=u1.id, u2=u2.id, a=a.id, b=b.id, d=d, **{k: u.id for k, u in users.items()})
     db.close()
     return ids
 
@@ -188,6 +190,18 @@ def test_pages_units_and_actions(env):
     r = ask(s, "ميزان المراجعة")
     assert r.status_code == 200 and "ليس لديك صلاحية" in r.text
     assert "مافهمتش" in ask(s, "صباح الفل").text
+
+
+def test_unit_by_kind_words(env):
+    """«خلاطة اسفلت الخرج» تفتح كشف الوحدة مباشرة حتى لو اسمها المسجّل «اسفلت» وفيه أصناف فيها نفس الكلمات."""
+    c = client(env, "mgr")
+    for q in ("عايز كشف حساب خلاطة اسفلت الخرج", "كشف حساب الخلاطة الخرج", "صرف خلاطة الاسفلت الخرج"):
+        r = ask(c, q)
+        assert r.status_code == 303 and r.headers["location"] == f"/unit-statement?site={env['s1']}&unit={env['u2']}", q
+    assert ask(c, "كشف حساب الكسارة الخرج").headers["location"] == f"/unit-statement?site={env['s1']}&unit={env['u1']}"
+    r = ask(c, "كشف حساب الكسارة")                 # من غير موقع وفيه أكتر من كسارة: يسأل أنهي واحدة
+    assert r.status_code == 200 and "هل تقصد" in r.text and "كسارة الخرج" in r.text and "كسارة حائل" in r.text
+    assert "ASK-3" in ask(c, "رصيد سير خلاطة اسفلت").text   # الصنف لسه بيتلاقى لما السؤال عنه
 
 
 def test_customer_only_for_accounts_roles(env):
