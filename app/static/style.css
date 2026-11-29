@@ -657,3 +657,22 @@ html[data-mode=dark] .dboard .btn.sec:hover{background:rgba(255,255,255,.05)}
 html[data-mode=dark] .dboard td.low,html[data-mode=dark] .dboard .low{color:#FF8A80}
 .onlyprint{display:none}
 @media print{.onlyprint{display:block !important}}
+
+
+/* ===== خانة «اسأل البرنامج» ===== */
+.askbar{display:flex;gap:8px;margin-bottom:14px}
+.askbar input{flex:1;padding:10px 14px;border-radius:12px;font-size:15px}
+.askbar .btn{border-radius:12px;white-space:nowrap}
+.ask-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:4px 0 12px}.ask-head h2{margin:0;font-size:19px}
+.ask-kpis .kpi{min-height:0;padding:16px 18px}.ask-kpis{margin-bottom:16px}.ask-kpis .kpi{margin-bottom:0}
+@media (min-width:701px){.ask-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}.ask-kpis.k1,.ask-kpis.k2,.ask-kpis.k3,.ask-kpis.k5,.ask-kpis.k6{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.ask-links{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.ask-opts a{display:flex;align-items:center;gap:10px;padding:11px 12px;border-bottom:1px solid var(--line);color:inherit;text-decoration:none;border-radius:8px}
+.ask-opts b{flex:1;min-width:0}.ask-opts .muted{white-space:nowrap}
+.ask-opts a:last-child{border-bottom:0}.ask-opts a:hover{background:rgba(var(--brand-rgb),.06)}
+.ask-opts .tag{font-size:12px;font-weight:700;padding:2px 9px;border-radius:999px;background:rgba(var(--brand-rgb),.09);color:var(--brand);white-space:nowrap}
+.ask-ex{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 14px}
+.ask-ex a{padding:7px 12px;border:1px solid var(--line);border-radius:999px;color:inherit;text-decoration:none;font-size:14px}
+.ask-ex a:hover{background:rgba(var(--brand-rgb),.06)}
+html[data-mode=dark] .ask-opts .tag{background:#2C3540;color:#E5E7EB}
+@media (max-width:700px){.askbar input{font-size:16px;padding:9px 12px}.askbar .btn{padding:8px 12px}}

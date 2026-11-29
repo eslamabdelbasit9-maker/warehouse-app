@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}اسأل البرنامج — {{ APP_NAME }}{% endblock %}
+{% block body %}
+<h1>اسأل البرنامج</h1>
+<form class="askbar noprint" method="get" action="/ask" role="search">
+  <input name="q" value="{{ q }}" placeholder="مثال: كشف حساب مورد … شهر 10 — رصيد صنف … — الوارد الشهر ده" autocomplete="off" {{ 'autofocus' if not card }} aria-label="اسأل البرنامج">
+  <button class="btn">عرض</button>
+</form>
+{% for n in notes %}<div class="flash warn">{{ n }}</div>{% endfor %}
+{% if card %}
+<div class="ask-head"><h2>{{ card.title }}</h2><span class="muted">{{ where }}</span></div>
+{% if card.kpis %}<div class="grid g4 ask-kpis k{{ card.kpis|length }}">{% for v, l in card.kpis %}<div class="card kpi"><div class="v">{{ v }}</div><div class="l">{{ l }}</div></div>{% endfor %}</div>{% endif %}
+{% if card.rows %}<div class="card"><div class="tw"><table class="t nofilter">
+<tr>{% for h, num in card.head %}<th{% if num %} class="n"{% endif %}>{{ h }}</th>{% endfor %}</tr>
+{% for r in card.rows %}<tr>{% for c in r %}<td{% if card.head[loop.index0][1] %} class="n"{% endif %}>{% if c is string %}{{ c }}{% else %}<a href="{{ c[1] }}">{{ c[0] }}</a>{% endif %}</td>{% endfor %}</tr>{% endfor %}
+</table></div>{% if card.note %}<p class="muted" style="margin:10px 0 0">{{ card.note }}</p>{% endif %}</div>
+{% elif card.note %}<div class="card muted">{{ card.note }}</div>{% endif %}
+<div class="ask-links noprint">{% for label, url in card.links %}<a class="btn{{ ' sec' if not loop.first }}" href="{{ url }}">{{ label }}</a>{% endfor %}</div>
+{% elif options %}
+<div class="card"><h2>هل تقصد؟</h2>{% if where %}<p class="muted">{{ where }}</p>{% endif %}
+<div class="ask-opts">{% for o in options %}<a href="{{ o.url }}"><span class="tag">{{ o.kind }}</span><b>{{ o.label }}</b>{% if o.sub %}<span class="muted">{{ o.sub }}</span>{% endif %}</a>{% endfor %}</div></div>
+{% else %}
+<div class="card">{% if miss %}<p><b>مافهمتش «{{ q }}».</b> جرّب صيغة قريبة من الأمثلة دي:</p>{% elif q %}<p class="muted" style="margin-top:0">أمثلة على اللي تقدر تكتبه:</p>{% else %}<p class="muted" style="margin-top:0">اكتب اللي عايزه بالعربي العادي — البرنامج يعرض الرقم نفسه أو يفتح الصفحة المطلوبة. أمثلة:</p>{% endif %}
+<div class="ask-ex">{% for e in examples %}<a href="/ask?q={{ e|urlencode }}">{{ e }}</a>{% endfor %}</div>
+<p class="muted" style="margin-bottom:0">تقدر تكتب اسم مورد أو صنف أو وحدة، ومعاه الموقع والفترة: «شهر 10»، «الشهر اللي فات»، «من 1/10 إلى 31/10»، «سنة 2025».</p></div>
+{% endif %}
+{% endblock %}

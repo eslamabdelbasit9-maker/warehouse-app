@@ -4226,3 +4226,323 @@ def payroll_slip(rid: int, lid: int, request: Request, db: Session = Depends(get
         return back(f"/payroll/{rid}")
     att = db.query(Attendance).filter_by(employee_id=l.employee_id, period=l.run.period).first()
     return render(request, "hr_slip.html", user, l=l, run=l.run, att=att, co=company_info(db))
+
+
+# ================= خانة «اسأل البرنامج» =================
+# المستخدم يكتب جملة («كشف حساب مورد كذا شهر 10»، «رصيد بحص 3/4 نجران») والبرنامج يفهمها بقواعد ثابتة (app/ask.py)
+# ويعرض الرقم نفسه أو يفتح الصفحة المطلوبة. كل نتيجة بنفس صلاحيات صفحتها الأصلية ومواقع المستخدم — ومفيش أي خدمة خارجية.
+from urllib.parse import urlencode  # noqa: E402
+
+from . import ask as ASK  # noqa: E402
+
+SUP_VIEW = ("storekeeper", "engineer", "manager", "final", "admin")   # نفس صلاحية صفحة الموردين
+ASK_KIND = {"supplier": "مورد", "customer": "عميل", "item": "صنف", "unit": "وحدة", "page": "صفحة", "action": "إجراء"}
+
+
+def _ask_url(path, **params):
+    p = {k: v for k, v in params.items() if v not in (None, "")}
+    return path + ("?" + urlencode(p) if p else "")
+
+
+def _ask_can_page(db, user, roles):
+    if roles is None:
+        return True
+    if roles == "approver":
+        return db.query(ApprovalRoute.id).filter(ApprovalRoute.user_id == user.id).first() is not None
+    return user.has(*roles)
+
+
+def _ask_suppliers(db, user):
+    """الموردين اللي المستخدم يقدر يشوفهم: {المفتاح الموحّد: (الاسم، نص المطابقة)} — القائمة + موردي فواتير مواقعه."""
+    ids = [s.id for s in user_sites(db, user)]
+    names = dict.fromkeys(supplier_names(db), 0)
+    for nm, n in (db.query(Receipt.supplier, func.count(Receipt.id))
+                  .filter(Receipt.site_id.in_(ids), Receipt.supplier.isnot(None), ~Receipt.supplier.like("تحويل%"))
+                  .group_by(Receipt.supplier)):
+        names[nm] = names.get(nm, 0) + n
+    groups = {}
+    for nm, n in names.items():
+        key, region, clean = _sup_key(nm)
+        if key:
+            g = groups.setdefault(key, {"names": {}, "regions": set()})
+            g["names"][clean] = g["names"].get(clean, 0) + n + 1
+            if region:
+                g["regions"].add(region)
+    return {k: (max(g["names"].items(), key=lambda x: (x[1], len(x[0])))[0],
+                " ".join([*g["names"], *g["regions"]])) for k, g in groups.items()}
+
+
+def _ask_supplier_card(db, user, key, name, a, site):
+    """الرقم نفسه للمورد: فواتيره في الفترة (من الوارد) + الرصيد المستحق (من الحسابات) — كلٌّ حسب صلاحيته."""
+    f, t = a.d_from, a.d_to
+    kpis, head, rows, links, note = [], [], [], [], ""
+    if user.has(*SUP_VIEW):
+        _, _, recs = _supplier_receipts(db, user, site.id if site else None, f, t)
+        mine = [r for r in recs if _sup_key(r.supplier)[0] == key]
+        if mine:   # سطور الفواتير في استعلام واحد بدل استعلام لكل فاتورة
+            db.query(Receipt).options(selectinload(Receipt.lines)).filter(Receipt.id.in_([r.id for r in mine])).all()
+        kpis += [(str(len(mine)), "عدد الفواتير"), (S.fmt(sum(r.net for r in mine)), "قبل الضريبة"),
+                 (S.fmt(sum(r.vat for r in mine)), "الضريبة 15%"), (S.fmt(sum(r.gross for r in mine)), "الإجمالي شامل الضريبة")]
+        head = [("التاريخ", False), ("رقم الفاتورة", False), ("الموقع", False), ("شامل الضريبة", True)]
+        rows = [[str(r.date), (r.invoice_no or "—", f"/receipts/{r.id}"), r.site.name, S.fmt(r.gross)] for r in reversed(mine[-8:])]
+        if len(mine) > 8:
+            note = f"آخر 8 فواتير من {len(mine)}"
+        links.append(("كشف فواتير المورد كامل", _ask_url("/suppliers/statement", k=key, site=site.id if site else None, **{"from": f, "to": t})))
+    if user.has(*PAY_VIEW):
+        AC.sync(db)
+        upto = t or date.today()
+        parties = [p for p in AC.supplier_balances(db, upto) if _sup_key(p)[0] == key]
+        lines = []
+        ob = 0.0
+        for p in parties:
+            o, rs = AC.supplier_statement(db, p, f, upto)
+            ob += o
+            lines += [l for l, _ in rs]
+        paid, billed = sum(l.debit or 0 for l in lines), sum(l.credit or 0 for l in lines)
+        if not user.has(*SUP_VIEW):
+            kpis += [(S.fmt(billed), "فواتير الفترة")]
+            head = [("التاريخ", False), ("البيان", False), ("فواتير", True), ("سداد", True)]
+            lines.sort(key=lambda l: (l.entry.date, l.entry.id))
+            rows = [[str(l.entry.date), l.entry.memo or "", S.fmt(l.credit) if l.credit else "", S.fmt(l.debit) if l.debit else ""]
+                    for l in reversed(lines[-8:])]
+        kpis += [(S.fmt(paid), "المسدَّد في الفترة"), (S.fmt(ob + billed - paid), f"الرصيد المستحق حتى {upto}")]
+        for p in parties[:3]:
+            links.append((f"كشف الحساب (فواتير وسداد){' — ' + p if len(parties) > 1 else ''}",
+                          _ask_url("/payables/statement", party=p, date_from=f, date_to=t)))
+    return dict(title=f"المورد: {name}", kpis=kpis, head=head, rows=rows, links=links, note=note)
+
+
+def _ask_customer_card(db, user, name, a):
+    f, upto = a.d_from, a.d_to or date.today()
+    AC.sync(db)
+    ob, rs = AC.party_statement(db, "ar", name, f, upto)
+    inv, got = sum(l.debit or 0 for l, _ in rs), sum(l.credit or 0 for l, _ in rs)
+    kpis = [(S.fmt(inv), "فواتير الفترة"), (S.fmt(got), "تحصيل الفترة"), (S.fmt(rs[-1][1] if rs else ob), f"المستحق على العميل حتى {upto}")]
+    rows = [[str(l.entry.date), l.entry.memo or "", S.fmt(l.debit) if l.debit else "", S.fmt(l.credit) if l.credit else "", S.fmt(bal)]
+            for l, bal in reversed(rs[-8:])]
+    return dict(title=f"العميل: {name}", kpis=kpis, rows=rows, note=f"آخر 8 حركات من {len(rs)}" if len(rs) > 8 else "",
+                head=[("التاريخ", False), ("البيان", False), ("فواتير", True), ("تحصيل", True), ("الرصيد", True)],
+                links=[("كشف حساب العميل كامل", _ask_url("/receivables/statement", party=name, date_from=f, date_to=a.d_to))])
+
+
+def _ask_item_card(db, user, item, a, site):
+    """رصيد الصنف في مواقع المستخدم (أو الموقع المكتوب) — نفس أرقام كرت الصنف. حركة الفترة تظهر لما يكون موقع واحد."""
+    f, t = a.d_from, a.d_to
+    sites = [site] if site else user_sites(db, user)
+
+    def table(sid, upto):
+        if item.category == "raw":
+            return S.raw_stock_table(db, sid, upto=upto).get(item.id)
+        return S.stock_table(db, sid, [item.id], upto=upto).get(item.id)
+
+    kpis, rows, links = [], [], []
+    if item.category in ("raw", "spare"):
+        per = [(s, st) for s in sites for st in [table(s.id, t)] if st]
+        total = sum(st["cur"] for _, st in per)
+        kpis = [(f"{S.fmt(total)} {item.uom}", f"الرصيد في {t}" if t else "الرصيد الحالي")]
+        if len(per) == 1:
+            s, st = per[0]
+            kpis += [(S.fmt(st["avg"]), "متوسط السعر"), (S.fmt(st["value"]), "قيمة الرصيد"), (S.fmt(st["pending_qty"]), "قيد الاعتماد")]
+            if f:   # حركة الفترة = (لحد آخرها) − (لحد قبل أولها)
+                b0 = table(s.id, f - timedelta(days=1)) or {}
+                inq = sum(st.get(k, 0) - b0.get(k, 0) for k in ("in_qty", "tr_in_qty", "prod_qty"))
+                outq = sum(st.get(k, 0) - b0.get(k, 0) for k in ("out_qty", "tr_out_qty"))
+                kpis += [(S.fmt(inq), "وارد الفترة"), (S.fmt(outq), "منصرف الفترة")]
+        else:
+            kpis.append((S.fmt(sum(st["value"] for _, st in per)), "قيمة الرصيد"))
+        rows = [[(s.name, _ask_url(f"/stock/{item.id}", site=s.id, date_from=f, date_to=t)), S.fmt(st["cur"]),
+                 S.fmt(st["pending_qty"]), S.fmt(st["avg"]), S.fmt(st["value"])] for s, st in per]
+        head = [("الموقع", False), ("الرصيد", True), ("قيد الاعتماد", True), ("متوسط السعر", True), ("القيمة", True)]
+        one = per[0][0] if len(per) == 1 else (site or (sites[0] if sites else None))
+        if one:
+            links.append(("كرت الصنف (كل الحركات)", _ask_url(f"/stock/{item.id}", site=one.id, date_from=f, date_to=t)))
+            if user.has("requester", "storekeeper") and item.active:
+                links.append(("طلب صرف جديد", _ask_url(f"/requests/new/{'raw' if item.category == 'raw' else 'spare'}", site=one.id)))
+        note = "" if per else "لا يوجد رصيد ولا حركة للصنف في المواقع المتاحة لك"
+    else:   # الأصول وأدوات السلامة ليها مخزن العهد
+        head, note = [], "الصنف ده من الأصول / أدوات السلامة — رصيده في مخزن العهد"
+        links.append(("مخزن الأصول وأدوات السلامة", _ask_url("/custody/stock", site=site.id if site else None)))
+    return dict(title=f"الصنف: {item.code} — {item.name}", kpis=kpis, head=head, rows=rows, links=links, note=note)
+
+
+def _ask_examples(db, user):
+    """أمثلة حقيقية من بيانات المستخدم نفسه (موقعه ومورد وصنف عنده)."""
+    sites = user_sites(db, user)
+    site = sites[0].name if sites else ""
+    ex = []
+    sup = _ask_suppliers(db, user) if (user.has(*SUP_VIEW) or user.has(*PAY_VIEW)) else {}
+    if sup:
+        ex.append(f"كشف حساب مورد {next(iter(sup.values()))[0]} الشهر اللي فات")
+    it = db.query(Item).filter(Item.active.is_(True), Item.category == "raw").order_by(Item.code).first()
+    if it:
+        ex.append(f"رصيد {it.name} {site}".strip())
+    sp = db.query(Item).filter(Item.active.is_(True), Item.category == "spare").order_by(Item.code).first()
+    if sp:
+        ex.append(f"حركة صنف {sp.name} من 1/1 إلى 31/3")
+    u = next((u for s in sites for u in s.units if u.active), None)
+    if u:
+        ex.append(f"كشف حساب {u.name} {site} شهر {date.today().month}")
+    if user.has("storekeeper"):
+        ex.append(f"استلام مواد خام {site}".strip())
+    if user.has("requester", "storekeeper"):
+        ex.append("صرف قطع غيار")
+    ex += ["الوارد الشهر ده", "الأصناف الراكدة"] if user.has("engineer", "manager", "final", "storekeeper") else ["الوارد الشهر ده"]
+    return ex
+
+
+@app.get("/ask", response_class=HTMLResponse)
+def ask_page(request: Request, q: str = "", pick: str = "", db: Session = Depends(get_db), user: User = Depends(current_user)):
+    q = " ".join((q or "").split())[:200]
+    if not q:
+        return render(request, "ask.html", user, q="", examples=_ask_examples(db, user))
+    a = ASK.parse(q, date.today())
+    sites = user_sites(db, user)
+    site, toks = ASK.find_site(a.tokens, [(s, [s.name, s.code]) for s in sites])
+    notes = []   # توضيحات للمستخدم: موقع مش من مواقعه، صفحة مالوش صلاحية عليها، اسم مش موجود
+    if not site:   # موقع مكتوب بس مش من مواقع المستخدم: نقولّه ونكمّل على مواقعه
+        other, rest_toks = ASK.find_site(a.tokens, [(s, [s.name, s.code]) for s in db.query(Site).filter(Site.active.is_(True))])
+        if other:
+            toks = rest_toks
+            notes.append(f"الموقع «{other.name}» غير متاح لك — النتيجة من مواقعك فقط")
+    ASK.classify(a, toks)
+    f, t = a.d_from, a.d_to
+    where = " — ".join(x for x in [site.name if site else "", a.period] if x)
+
+    def page(**ctx):
+        return render(request, "ask.html", user, q=q, notes=notes, **ctx)
+
+    def go(label, url):   # فتح الصفحة مباشرة مع سطر يوضح اللي اتفهم
+        flash(request, "🔎 " + " — ".join(x for x in [label, where] if x))
+        for n in notes:
+            flash(request, n, "warn")
+        return back(url)
+
+    def answer(kind, obj):
+        if kind == "supplier" and (user.has(*SUP_VIEW) or user.has(*PAY_VIEW)):
+            sup = _ask_suppliers(db, user)
+            if obj in sup:
+                return _ask_supplier_card(db, user, obj, sup[obj][0], a, site)
+        elif kind == "customer" and user.has(*SINV_VIEW):
+            c = db.query(Customer).filter(Customer.name == obj).first()
+            if c:
+                return _ask_customer_card(db, user, c.name, a)
+        elif kind == "item":
+            it = db.get(Item, int(obj)) if str(obj).isdigit() else None
+            if it:
+                return _ask_item_card(db, user, it, a, site)
+        return None
+
+    def unit_url(u):
+        return _ask_url("/unit-statement", site=u.site_id, unit=u.id, **{"from": f, "to": t})
+
+    # اختيار من قائمة «هل تقصد»
+    if pick:
+        kind, _, val = pick.partition(":")
+        if kind == "unit":
+            u = next((u for s in sites for u in s.units if str(u.id) == val), None)
+            if u:
+                return go(f"كشف حساب الوحدة — {u.name}" + ("" if site else f" — {u.site.name}"), unit_url(u))
+        card = answer(kind, val)
+        if card:
+            return page(card=card, where=where or "كل المواقع — كل الفترات")
+
+    hits = []   # (الدرجة، النوع، العنوان، الوصف، الرابط أو None، pick)
+    name_q = a.rest
+    matched = ASK.match_pages(toks)
+    pages = [(n, pg, [x for x in left if x in name_q]) for n, pg, left in matched if _ask_can_page(db, user, pg[4])]
+    blocked = [f"ليس لديك صلاحية على «{pg[1]}»" for _, pg, _ in matched if not _ask_can_page(db, user, pg[4])]
+    # 1) الإجراءات: استلام جديد / طلب صرف جديد
+    new_receipt = "receive" in a.verbs or ("new" in a.verbs and any(pg[0] == "receipts" for _, pg, _ in pages))
+    if new_receipt and user.has("storekeeper"):
+        kind = a.raw_kind or "spare"
+        hits.append((0.97, "action", f"استلام جديد (فاتورة وارد) — {ITEM_CATS[kind]}", site.name if site else "",
+                     _ask_url("/receipts/new", site=site.id if site else None, kind=kind), ""))
+    elif new_receipt:   # تسجيل الوارد لأمين المستودع — لغيره «استلام مواد خام مكة» = فواتير الوارد
+        hits.append((0.95, "page", "الوارد" + (f" — {ITEM_CATS[a.raw_kind]}" if a.raw_kind else ""), where,
+                     _ask_url("/receipts", site=site.id if site else None, cat=a.raw_kind, date_from=f, date_to=t), ""))
+    can_issue = user.has("requester", "storekeeper")
+    if "issue" in a.verbs and not name_q and not a.period and can_issue:
+        for k in ([a.raw_kind] if a.raw_kind else ["spare", "raw"]):
+            hits.append((0.95, "action", f"طلب صرف جديد — {REQ_TYPES[k].replace('صرف ', '')}", site.name if site else "",
+                         _ask_url(f"/requests/new/{k}", site=site.id if site else None), ""))
+    elif "issue" in a.verbs and not name_q:   # «صرف قطع غيار شهر 10» = طلبات الصرف في الفترة
+        month = f"{f.year}-{f.month:02d}" if f and f.day == 1 and t == ASK._month_end(f.year, f.month) else None
+        hits.append((0.9, "page", "طلبات الصرف" + (f" — {REQ_TYPES[a.raw_kind]}" if a.raw_kind else ""), where,
+                     _ask_url("/requests", type=a.raw_kind, site=site.id if site else None, month=month), ""))
+    acted = bool(hits)
+
+    # 2) الأسماء: مورد / عميل / صنف / وحدة — إلا لو الجملة كلها اسم صفحة («الوارد شهر 10») ومفيش نوع مكتوب
+    full_page = bool(pages) and not pages[0][2] and not a.types
+    if name_q and not acted and not full_page:
+        want = a.types or {"supplier", "customer", "item", "unit"}
+        typed = 0.05 if a.types else 0.0
+        if "supplier" in want and (user.has(*SUP_VIEW) or user.has(*PAY_VIEW)):
+            sup = _ask_suppliers(db, user)
+            b = typed + 0.03 * bool(a.verbs & {"statement", "invoices"})
+            for sc, key in ASK.rank(name_q, [(k, v[1]) for k, v in sup.items()]):
+                hits.append((sc + b, "supplier", sup[key][0], "", None, f"supplier:{key}"))
+        if "customer" in want and user.has(*SINV_VIEW):
+            for sc, nm in ASK.rank(name_q, [(nm, nm) for (nm,) in db.query(Customer.name)]):
+                hits.append((sc + typed, "customer", nm, "", None, f"customer:{nm}"))
+        elif a.types == {"customer"}:
+            blocked.append("ليس لديك صلاحية على حسابات العملاء")
+        if "unit" in want:
+            b = typed + 0.03 * bool(a.verbs & {"statement", "issue"})
+            units = [u for s in ([site] if site else sites) for u in s.units if u.active]
+            for sc, u in ASK.rank(name_q, [(u, u.name) for u in units]):
+                hits.append((sc + b, "unit", u.name, u.site.name, unit_url(u), f"unit:{u.id}"))
+        if "item" in want:
+            # «كشف حساب» غالبًا مورد/عميل/وحدة مش صنف، و«حركة/رصيد» غالبًا صنف
+            b = typed + 0.03 * bool(a.verbs & {"moves", "balance"}) - 0.1 * (bool(a.verbs & {"statement"}) and not a.verbs & {"moves", "balance"})
+            qy = db.query(Item.id, Item.code, Item.name, Item.category)
+            info = {i: (c, n, cat) for i, c, n, cat in (qy.filter(Item.category == a.raw_kind) if a.raw_kind else qy)}
+            best = {}   # بالاسم أو بالكود — الأعلى للصنف
+            for sc, iid in (ASK.rank(name_q, [(i, n) for i, (_, n, _) in info.items()])
+                            + ASK.rank(name_q, [(i, c) for i, (c, _, _) in info.items()], min_cov=0.99)):
+                best[iid] = max(sc, best.get(iid, 0))
+            for iid, sc in best.items():
+                c, n, cat = info[iid]
+                hits.append((sc + b, "item", f"{c} — {n}", ITEM_CATS.get(cat, ""), None, f"item:{iid}"))
+        if not hits and a.types and not blocked:
+            notes.append(f"لا يوجد {' / '.join(ASK_KIND[k] for k in sorted(a.types))} بهذا الاسم في المتاح لك — جرّب جزءًا من الاسم")
+
+    # 3) الصفحات («الأصناف الراكدة»، «الوارد شهر 10»، «ميزان المراجعة»…)
+    if not acted:
+        named = bool(a.types) and any(h[0] >= 0.75 for h in hits)   # «كشف حساب مورد الإنتاج» = مورد اسمه كده، مش صفحة الإنتاج
+        for n, pg, left in pages[:4]:
+            key, label, url, _, _, site_p, date_p = pg
+            params = {site_p: site.id} if (site_p and site) else {}
+            if date_p and f:
+                params.update({date_p[0]: f, date_p[1]: t})
+            hits.append((0.9 if not (left or named) else 0.5, "page", label, where, _ask_url(url, **params), ""))
+        if not name_q and not pages:   # «رصيد الموردين»، «كشف حساب عميل» من غير اسم = صفحة القائمة
+            sid = site.id if site else None
+            if "supplier" in a.types and "balance" in a.verbs and user.has(*PAY_VIEW):
+                hits.append((0.9, "page", "أرصدة الموردين", where, _ask_url("/payables", date_to=t), ""))
+            elif "supplier" in a.types and user.has(*SUP_VIEW):
+                hits.append((0.9, "page", "الموردين", where, _ask_url("/suppliers", site=sid, **{"from": f, "to": t}), ""))
+            elif "customer" in a.types and user.has(*SINV_VIEW):
+                hits.append((0.9, "page", "أرصدة العملاء", where, _ask_url("/receivables", date_to=t), ""))
+            elif "unit" in a.types:
+                hits.append((0.9, "page", "كشف حساب الوحدة", where, _ask_url("/unit-statement", site=sid, **{"from": f, "to": t}), ""))
+            elif "item" in a.types or "balance" in a.verbs:
+                raw = a.raw_kind == "raw"
+                hits.append((0.9, "page", "أرصدة المواد الخام" if raw else "أرصدة قطع الغيار", where,
+                             _ask_url("/raw-stock" if raw else "/stock", site=sid, date_from=f, date_to=t), ""))
+
+    hits.sort(key=lambda h: -h[0])
+    if not hits:   # سبب عدم وجود نتيجة (صلاحية / اسم غير موجود) يظهر هنا بس — مش فوق إجابة صحيحة
+        notes += blocked
+        return page(miss=not notes, examples=_ask_examples(db, user))
+    top, nxt = hits[0], (hits[1][0] if len(hits) > 1 else 0.0)
+    # متأكد = نتيجة واضحة ومفيش منافس قريب؛ غير كده نعرض «هل تقصد» بدل ما نخمّن
+    sure = (top[0] >= 0.75 and (len(hits) == 1 or top[0] - nxt >= 0.1 or (top[0] >= 0.99 > nxt))) or (len(hits) == 1 and top[1] == "page")
+    if sure:
+        if top[4]:
+            label = f"كشف حساب الوحدة — {top[2]}" + ("" if site else f" — {top[3]}") if top[1] == "unit" else top[2]
+            return go(label, top[4])
+        card = answer(*top[5].split(":", 1))
+        if card:
+            return page(card=card, where=where or "كل المواقع — كل الفترات")
+    options = [dict(kind=ASK_KIND[h[1]], label=h[2], sub=h[3], url=h[4] or _ask_url("/ask", q=q, pick=h[5])) for h in hits[:6]]
+    return page(options=options, where=where)
