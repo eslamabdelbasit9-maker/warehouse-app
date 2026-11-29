@@ -4473,43 +4473,54 @@ def ask_page(request: Request, q: str = "", pick: str = "", db: Session = Depend
 
     # 2) الأسماء: مورد / عميل / صنف / وحدة — إلا لو الجملة كلها اسم صفحة («الوارد شهر 10») ومفيش نوع مكتوب
     full_page = bool(pages) and not pages[0][2] and not a.types
-    if name_q and not acted and not full_page:
-        # «كشف حساب خلاطة اسفلت نجران» = وحدة بنوعها، مش صنف ولا مورد (إلا لو السؤال عن رصيد/حركة صنف)
-        only_unit = all(x in ASK.UNIT_WORDS for x in name_q) and not a.verbs & {"balance", "moves"}
-        want = a.types or ({"unit"} if only_unit else {"supplier", "customer", "item", "unit"})
-        typed = 0.05 if a.types else 0.0
+    # «كشف حساب خلاطة اسفلت نجران» = وحدة بنوعها، مش صنف ولا مورد (إلا لو السؤال عن رصيد/حركة صنف)
+    only_unit = all(x in ASK.UNIT_WORDS for x in name_q) and not a.verbs & {"balance", "moves"}
+    want = a.types or ({"unit"} if only_unit else {"supplier", "customer", "item", "unit"})
+    typed = 0.05 if a.types else 0.0
+
+    def names(cov):
+        """الأسماء القريبة من المكتوب. cov = أقل نسبة من كلمات الجملة لازم تتطابق مع الاسم."""
+        out = []
         if "supplier" in want and (user.has(*SUP_VIEW) or user.has(*PAY_VIEW)):
             sup = _ask_suppliers(db, user)
             b = typed + 0.03 * bool(a.verbs & {"statement", "invoices"})
-            for sc, key in ASK.rank(name_q, [(k, v[1]) for k, v in sup.items()]):
-                hits.append((sc + b, "supplier", sup[key][0], "", None, f"supplier:{key}"))
+            for sc, key in ASK.rank(name_q, [(k, v[1]) for k, v in sup.items()], min_cov=cov):
+                out.append((sc + b, "supplier", sup[key][0], "", None, f"supplier:{key}"))
         if "customer" in want and user.has(*SINV_VIEW):
-            for sc, nm in ASK.rank(name_q, [(nm, nm) for (nm,) in db.query(Customer.name)]):
-                hits.append((sc + typed, "customer", nm, "", None, f"customer:{nm}"))
-        elif a.types == {"customer"}:
-            blocked.append("ليس لديك صلاحية على حسابات العملاء")
+            for sc, nm in ASK.rank(name_q, [(nm, nm) for (nm,) in db.query(Customer.name)], min_cov=cov):
+                out.append((sc + typed, "customer", nm, "", None, f"customer:{nm}"))
         if "unit" in want:
             b = typed + 0.03 * bool(a.verbs & {"statement", "issue"})
             units = [u for s in ([site] if site else sites) for u in s.units if u.active]
-            found = ASK.rank(name_q, [(u, f"{u.name} {ASK.UNIT_KIND_TEXT.get(u.kind, '')}") for u in units])
+            found = ASK.rank(name_q, [(u, f"{u.name} {ASK.UNIT_KIND_TEXT.get(u.kind, '')}") for u in units], min_cov=cov)
             # لو أكتر من وحدة قريبة (اسمين متشابهين في نفس الموقع) عدد طلبات كل واحدة بيوضّح أنهي المستخدمة
             n_req = dict(db.query(Req.unit_id, func.count(Req.id)).filter(Req.unit_id.in_([u.id for _, u in found]))
                          .group_by(Req.unit_id)) if len(found) > 1 else {}
             for sc, u in found:
                 sub = u.site.name + (f" — {n_req.get(u.id, 0)} طلب صرف" if n_req else "")
-                hits.append((sc + b, "unit", u.name, sub, unit_url(u), f"unit:{u.id}"))
+                out.append((sc + b, "unit", u.name, sub, unit_url(u), f"unit:{u.id}"))
         if "item" in want:
             # «كشف حساب» غالبًا مورد/عميل/وحدة مش صنف، و«حركة/رصيد» غالبًا صنف
             b = typed + 0.03 * bool(a.verbs & {"moves", "balance"}) - 0.1 * (bool(a.verbs & {"statement"}) and not a.verbs & {"moves", "balance"})
             qy = db.query(Item.id, Item.code, Item.name, Item.category)
             info = {i: (c, n, cat) for i, c, n, cat in (qy.filter(Item.category == a.raw_kind) if a.raw_kind else qy)}
             best = {}   # بالاسم أو بالكود — الأعلى للصنف
-            for sc, iid in (ASK.rank(name_q, [(i, n) for i, (_, n, _) in info.items()])
+            for sc, iid in (ASK.rank(name_q, [(i, n) for i, (_, n, _) in info.items()], min_cov=cov)
                             + ASK.rank(name_q, [(i, c) for i, (c, _, _) in info.items()], min_cov=0.99)):
                 best[iid] = max(sc, best.get(iid, 0))
             for iid, sc in best.items():
                 c, n, cat = info[iid]
-                hits.append((sc + b, "item", f"{c} — {n}", ITEM_CATS.get(cat, ""), None, f"item:{iid}"))
+                out.append((sc + b, "item", f"{c} — {n}", ITEM_CATS.get(cat, ""), None, f"item:{iid}"))
+        return out
+
+    loose = False   # نتايج تقريبية (جزء من الكلام بس اتطابق): تتعرض كاختيارات ومفيش فتح مباشر
+    if name_q and not acted and not full_page:
+        hits += names(0.6)
+        if "customer" in a.types and not user.has(*SINV_VIEW):
+            blocked.append("ليس لديك صلاحية على حسابات العملاء")
+        if not hits and len(name_q) > 1:   # مفيش اسم مطابق: نعرض الأقرب بدل «مافهمتش»
+            hits += [(sc * 0.7, *rest) for sc, *rest in names(0.34)]
+            loose = bool(hits)
         if not hits and a.types and not blocked:
             notes.append(f"لا يوجد {' / '.join(ASK_KIND[k] for k in sorted(a.types))} بهذا الاسم في المتاح لك — جرّب جزءًا من الاسم")
 
@@ -4543,7 +4554,8 @@ def ask_page(request: Request, q: str = "", pick: str = "", db: Session = Depend
         return page(miss=not notes, examples=_ask_examples(db, user))
     top, nxt = hits[0], (hits[1][0] if len(hits) > 1 else 0.0)
     # متأكد = نتيجة واضحة ومفيش منافس قريب؛ غير كده نعرض «هل تقصد» بدل ما نخمّن
-    sure = (top[0] >= 0.75 and (len(hits) == 1 or top[0] - nxt >= 0.1 or (top[0] >= 0.99 > nxt))) or (len(hits) == 1 and top[1] == "page")
+    sure = not loose and ((top[0] >= 0.75 and (len(hits) == 1 or top[0] - nxt >= 0.1 or (top[0] >= 0.99 > nxt)))
+                          or (len(hits) == 1 and top[1] == "page"))
     if sure:
         if top[4]:
             label = f"كشف حساب الوحدة — {top[2]}" + ("" if site else f" — {top[3].split(' — ')[0]}") if top[1] == "unit" else top[2]
@@ -4552,4 +4564,6 @@ def ask_page(request: Request, q: str = "", pick: str = "", db: Session = Depend
         if card:
             return page(card=card, where=where or "كل المواقع — كل الفترات")
     options = [dict(kind=ASK_KIND[h[1]], label=h[2], sub=h[3], url=h[4] or _ask_url("/ask", q=q, pick=h[5])) for h in hits[:6]]
+    if loose:
+        notes.append("مش متأكد من قصدك — دي أقرب النتايج للي كتبته")
     return page(options=options, where=where)

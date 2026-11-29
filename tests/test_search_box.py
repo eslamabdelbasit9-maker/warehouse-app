@@ -47,6 +47,8 @@ def test_period(q, d_from, d_to):
 def test_classify_and_names():
     a = A.classify(A.parse("عايز كشف حساب المورد الشامل الجديد شهر 10", T))
     assert a.types == {"supplier"} and "statement" in a.verbs and a.rest == ["شامل", "جديد"]
+    a = A.classify(A.parse("ابغى فواتير الفهد حق شهر 9", T))   # صياغة سعودية
+    assert a.verbs == {"invoices"} and a.rest == ["فهد"] and a.d_from == date(2026, 9, 1)
     a = A.classify(A.parse("وارد جديد", T))
     assert "new" in a.verbs and a.rest == ["وارد"]
     a = A.classify(A.parse("صرف قطع غيار", T))
@@ -72,6 +74,11 @@ def test_site_and_pages():
     assert A.find_site(A.parse("الوارد فى الكدمى", T).tokens, sites)[0] == "KDM"
     assert A.find_site(A.parse("انتاج مكه", T).tokens, sites)[0] == "MKH"
     assert A.find_site(A.parse("رصيد فلتر", T).tokens, sites)[0] is None
+    # موقع اسمه أكتر من كلمة: كلمة واحدة مميزة منه تكفي، والكلمة المشتركة بين موقعين لأ
+    two = [("JZ", ["الكدمي جازان", "KDM"]), ("S", ["جنوب الرياض", "SR"]), ("N", ["شمال الرياض", "NR"])]
+    assert A.find_site(A.parse("ابغى صرف اسفلت الكدمى شهر 5", T).tokens, two) == ("JZ", ["ابغي", "صرف", "اسفلت"])
+    assert A.find_site(A.parse("الوارد جنوب", T).tokens, two)[0] == "S"
+    assert A.find_site(A.parse("الوارد الرياض", T).tokens, two)[0] is None
     keys = lambda q: [pg[0] for _, pg, _ in A.match_pages(A.parse(q, T).tokens)]
     assert keys("ميزان المراجعة") == ["trial"]
     assert keys("رصيد الموردين") == ["payables"]   # العبارة الأطول بتشيل «الموردين» اللي جواها
@@ -84,8 +91,10 @@ def env():
     init_db()
     db = SessionLocal()
     d = date.today().replace(day=1)   # كل الحركات في الشهر الحالي (القيود التلقائية بتبدأ من أول السنة الحالية)
-    s1, s2 = Site(code="KRJ", name="الخرج"), Site(code="HAL", name="حائل")
-    db.add_all([s1, s2]); db.flush()
+    s1, s2, s3 = Site(code="KRJ", name="الخرج"), Site(code="HAL", name="حائل"), Site(code="WDD", name="وادي الدواسر")
+    db.add_all([s1, s2, s3]); db.flush()
+    u3 = Unit(site_id=s3.id, name="اسفلت", kind="asphalt")
+    db.add(u3)
     u1 = Unit(site_id=s1.id, name="كسارة الخرج", kind="crusher")
     u2 = Unit(site_id=s1.id, name="اسفلت", kind="asphalt")   # اسمها المسجّل «اسفلت» والناس بتقول «خلاطة اسفلت»
     db.add_all([u1, u2, Unit(site_id=s2.id, name="كسارة حائل", kind="crusher")])
@@ -111,7 +120,7 @@ def env():
     db.add_all(users.values())
     db.commit()
     AC.mark_dirty()
-    ids = dict(s1=s1.id, s2=s2.id, u1=u1.id, u2=u2.id, a=a.id, b=b.id, d=d, **{k: u.id for k, u in users.items()})
+    ids = dict(s1=s1.id, s2=s2.id, s3=s3.id, u1=u1.id, u2=u2.id, u3=u3.id, a=a.id, b=b.id, d=d, **{k: u.id for k, u in users.items()})
     db.close()
     return ids
 
@@ -202,6 +211,16 @@ def test_unit_by_kind_words(env):
     r = ask(c, "كشف حساب الكسارة")                 # من غير موقع وفيه أكتر من كسارة: يسأل أنهي واحدة
     assert r.status_code == 200 and "هل تقصد" in r.text and "كسارة الخرج" in r.text and "كسارة حائل" in r.text
     assert "ASK-3" in ask(c, "رصيد سير خلاطة اسفلت").text   # الصنف لسه بيتلاقى لما السؤال عنه
+
+
+def test_free_wording_site_word_and_closest_results(env):
+    c = client(env, "mgr")
+    p = A.parse("شهر 5")
+    r = ask(c, "ابغى صرف اسفلت الدواسر شهر 5")      # كلمة واحدة من اسم الموقع «وادي الدواسر»
+    assert r.status_code == 303
+    assert r.headers["location"] == f"/unit-statement?site={env['s3']}&unit={env['u3']}&from={p.d_from}&to={p.d_to}"
+    r = ask(c, "ابغى صرف اسفلت زحل شهر 5")          # كلمة مش معروفة: يعرض الأقرب بدل «مافهمتش» ومن غير فتح مباشر
+    assert r.status_code == 200 and "مافهمتش" not in r.text and "أقرب النتايج" in r.text and "وادي الدواسر" in r.text
 
 
 def test_customer_only_for_accounts_roles(env):
